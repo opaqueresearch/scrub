@@ -1,0 +1,173 @@
+# scrub — source-IP stripping relay
+#
+# This file IS the configuration that runs in production. The trust page at /
+# serves this exact file from disk; it is not a copy.
+#
+# What this does:
+#   1. Receives telemetry POSTs from the UptimeBar app.
+#   2. Logs nothing about the request — no access log at all.
+#   3. Deletes the client IP headers BEFORE forwarding upstream.
+#   4. Forwards to UPSTREAM_URL.
+#
+# Fly.io injects Fly-Client-IP and X-Forwarded-For into every request and this
+# cannot be disabled at the platform level. So this relay necessarily RECEIVES
+# the client IP. It does not log it and does not pass it on. That is a property
+# of this config, not of Fly.
+#
+# Fly's platform logging captures stdout/stderr only, so whatever Caddy prints is
+# exactly what Fly retains. The logging block below is the complete control
+# surface — see the comment there for the three separate ways an IP can escape.
+{
+	# Caddy's own admin API — off. Nothing should be able to reconfigure this at
+	# runtime; the deployed image is the config. The admin API also logs
+	# remote_ip/remote_port/headers under the `admin.api` namespace, which is a
+	# second reason it stays off.
+	admin off
+
+	# ---------------------------------------------------------------------
+	# Logging. Read this carefully — the naive version of this config leaks.
+	#
+	# THREE things had to be handled, not one:
+	#
+	# 1. The ACCESS log carries remote_ip / client_ip / remote_port. Killed by
+	#    `output discard` on the site's log (below) — we have no operational
+	#    need for per-request logs, and not logging beats logging-then-redacting.
+	#
+	# 2. The ERROR log carries THE SAME request object as the access log
+	#    (caddyhttp/server.go: `errLog := s.errorLogger.WithLazy(loggableReq)`).
+	#    Setting `level ERROR` does NOT help — that gates severity, not request
+	#    context. Handled by `request delete` below: filters apply to whole
+	#    OBJECTS, not just leaf fields, so this drops the entire request subtree
+	#    (headers included) rather than requiring us to enumerate every header
+	#    that might carry an IP.
+	#
+	# 3. PANICS cannot be filtered at all. Go's stdlib does
+	#    `logf("http: panic serving %v: ...", c.remoteAddr, ...)` — the IP is
+	#    interpolated INTO THE MESSAGE STRING, so no field filter can touch it.
+	#    Caddy routes stdlib output to the `http.stdlib` namespace, so the only
+	#    control is to exclude that namespace outright.
+	#
+	# Also note: loggers are TEE'd (zapcore.NewTee) — every matching logger gets
+	# every entry. A filtered logger does NOT stop `default` from also emitting.
+	# The `exclude` list below is mandatory, not belt-and-braces.
+	#
+	# `delete` on a WRONG field path silently no-ops — it is indistinguishable
+	# from success. That is why this leans on `discard` and object-level delete
+	# rather than a long list of leaf paths that must each be exactly right.
+	# Verify with the runbook in README.md; do not assume.
+	# ---------------------------------------------------------------------
+	log default {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request delete
+			}
+		}
+		level ERROR
+
+		# http.stdlib     — panics/connection errors; the IP is inside the message
+		#                   STRING and is NOT filterable. Suppress entirely.
+		# admin.api       — logs remote_ip/remote_port/headers. Admin is off, but
+		#                   excluded defensively in case it is ever re-enabled.
+		# http.log.access — belt: the site-level `output discard` already kills
+		#                   this, but default is tee'd and would otherwise re-emit.
+		#                   (The Caddyfile adapter also auto-appends the
+		#                   site-scoped `http.log.access.log0` here.)
+		exclude http.stdlib admin.api http.log.access http.log.error
+	}
+}
+
+:8080 {
+	# ---------------------------------------------------------------------
+	# Access log — discarded outright.
+	#
+	# `output discard` short-circuits to a zapcore.NewNopCore(): the entry is
+	# dropped before encoding, so nothing is even serialized. Strictly stronger
+	# than filtering fields out of a line we then emit.
+	#
+	# We do not need per-request access logs. The relay's job is to forward one
+	# small POST and say nothing about it.
+	# ---------------------------------------------------------------------
+	log {
+		output discard
+	}
+
+	# ---------------------------------------------------------------------
+	# Trust page — serves this Caddyfile and the README verbatim from disk.
+	# ---------------------------------------------------------------------
+	handle /Caddyfile {
+		header Content-Type "text/plain; charset=utf-8"
+		root * /srv
+		rewrite * /Caddyfile
+		file_server
+	}
+
+	handle / {
+		root * /srv/public
+		file_server
+	}
+
+	# ---------------------------------------------------------------------
+	# Telemetry ingest.
+	# ---------------------------------------------------------------------
+	handle /v1/telemetry {
+		# --- Protection 1: method allowlist -------------------------------
+		# Only POST. Everything else is rejected before any other work.
+		@not_post not method POST
+		respond @not_post 405
+
+		# --- Protection 2: shared header ----------------------------------
+		# A speed bump, NOT authentication. UptimeBar is open-source, so this
+		# token is extractable from the client by anyone who looks. It stops
+		# drive-by scanners and lazy abuse; it does not stop a determined
+		# abuser, and it cannot — an anonymous client cannot be authenticated.
+		# Set via `fly secrets set SCRUB_TOKEN=...`; never committed.
+		@no_token not header X-Scrub-Token "{$SCRUB_TOKEN}"
+		respond @no_token 403
+
+		# --- Protection 3: body size cap ----------------------------------
+		# A telemetry payload is ~250 bytes. 4KB makes this endpoint useless
+		# as a general-purpose data sink while leaving headroom for schema
+		# growth.
+		request_body {
+			max_size 4KB
+		}
+
+		# --- The strip ----------------------------------------------------
+		# Caddy's reverse_proxy ADDS X-Forwarded-For by default. These
+		# `header_up -` directives remove the client IP headers so the
+		# upstream never receives them. This is the actual point of scrub.
+		reverse_proxy {$UPSTREAM_URL:https://api.uptimebar.app} {
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			header_up -Fly-Client-IP
+			header_up -Fly-Forwarded-Port
+			header_up -Fly-Region
+			header_up -CF-Connecting-IP
+			header_up -True-Client-IP
+
+			# Don't leak the client's TLS/transport details either.
+			header_up -X-Forwarded-Ssl
+			header_up -X-Forwarded-Port
+
+			# --- Protection 4: timeouts -----------------------------------
+			# Bounded dial/read/write so a slow-loris client can't tie up
+			# connections.
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 10s
+			}
+		}
+	}
+
+	# Health check for Fly. No upstream call, no logging value.
+	handle /health {
+		respond "ok" 200
+	}
+
+	# Everything else: nothing here.
+	handle {
+		respond 404
+	}
+}

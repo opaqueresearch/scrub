@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>scrub — source-IP stripping relay</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    max-width: 44rem; margin: 0 auto; padding: 2.5rem 1.25rem 5rem;
+  }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.05rem; margin: 2.25rem 0 .5rem; }
+  .sub { opacity: .65; margin: 0 0 2rem; }
+  pre {
+    background: rgba(128,128,128,.12); padding: .9rem 1rem; border-radius: 6px;
+    overflow-x: auto; font-size: .8rem; line-height: 1.5;
+  }
+  code { font-size: .85em; }
+  .flow {
+    background: rgba(128,128,128,.12); padding: 1rem; border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: .78rem; overflow-x: auto; white-space: pre;
+  }
+  .warn {
+    border-left: 3px solid #d97706; padding: .1rem 0 .1rem 1rem; margin: 1.25rem 0;
+  }
+  a { color: inherit; }
+  footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid rgba(128,128,128,.25); font-size: .875rem; opacity: .75; }
+</style>
+</head>
+<body>
+
+<h1>scrub</h1>
+<p class="sub">A source-IP stripping relay.</p>
+
+<p>
+  The <a href="https://github.com/opaqueresearch/uptimebar">UptimeBar</a> app can
+  send opt-in, anonymous telemetry — which monitoring providers you've configured,
+  roughly how many monitors, app version, OS. It's off by default.
+</p>
+
+<p>
+  We'd rather not know where you are. <strong>scrub</strong> sits in between,
+  deletes your IP address, and forwards the rest.
+</p>
+
+<div class="flow">UptimeBar app  ──HTTPS──▶  scrub  ──HTTPS──▶  api.uptimebar.app
+                        (strips IP)         (never sees your IP)</div>
+
+<h2>What this is not</h2>
+
+<div class="warn">
+  <p style="margin-top:0">
+    <strong>This is not anonymity.</strong> scrub and api.uptimebar.app are
+    <strong>both operated by Opaque Research LLC</strong>. We run both ends.
+  </p>
+  <p style="margin-bottom:0">
+    This is a policy and operational control — not a cryptographic guarantee. We
+    <em>could</em> join the two if we chose to. We say we don't, we've published
+    the config that shows we don't, and that's what you're trusting.
+  </p>
+</div>
+
+<p>
+  The real guarantee — where we <em>couldn't</em> see your IP even if we wanted
+  to — needs a neutral third party running the relay, via
+  <a href="https://www.rfc-editor.org/rfc/rfc9458.html">Oblivious HTTP</a>. That
+  costs money we don't have for a free app. If UptimeBar ever earns revenue, it's
+  the first thing we'd buy.
+</p>
+
+<p>
+  Anyone who tells you a relay they own themselves gives you anonymity is
+  overselling.
+</p>
+
+<h2>How your IP is removed</h2>
+
+<p>
+  Fly.io injects <code>Fly-Client-IP</code> and <code>X-Forwarded-For</code> into
+  every request and this can't be disabled at the platform level — so scrub
+  unavoidably <em>receives</em> your IP. It exists in memory for the life of the
+  request, because that's how TCP works. Then:
+</p>
+
+<p>
+  <strong>It's never logged.</strong> Fly's logging captures a process's stdout —
+  nothing more — so what Caddy prints is exactly what's retained. scrub doesn't
+  write access logs at all (rather than writing them and redacting), suppresses
+  request context from error logs, and excludes the one path where Go pastes the
+  IP directly into a crash message and no filter can reach it.
+</p>
+
+<p>
+  <strong>It's deleted from the request before forwarding.</strong> Caddy
+  <em>adds</em> <code>X-Forwarded-For</code> by default; scrub explicitly removes
+  it, along with every other client-IP header.
+</p>
+
+<p>Not written to disk. Not logged. Not forwarded.</p>
+
+<p style="opacity:.7;font-size:.9rem">
+  One honest residual: a fatal crash dumps stacks to stderr via the Go runtime,
+  below anything a config can control. Unlikely, not dismissable, and the reason
+  we describe this as a good control rather than an absolute one.
+</p>
+
+<h2>Read the config</h2>
+
+<p>
+  <a href="/Caddyfile"><strong>/Caddyfile</strong></a> — served from disk, not a
+  copy. This is the file that's running.
+</p>
+
+<p>
+  A page served by a process, describing that process, still requires trusting
+  the process. The stronger check is the source:
+  <a href="https://github.com/opaqueresearch/scrub">github.com/opaqueresearch/scrub</a>
+  — read the Caddyfile, read the 5-line Dockerfile, check the deployed commit.
+  It's small on purpose.
+</p>
+
+<footer>
+  <a href="https://github.com/opaqueresearch/scrub">source</a> ·
+  <a href="/Caddyfile">running config</a> ·
+  <a href="https://github.com/opaqueresearch/uptimebar">uptimebar</a> ·
+  Opaque Research LLC
+</footer>
+
+</body>
+</html>
