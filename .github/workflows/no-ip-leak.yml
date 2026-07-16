@@ -165,9 +165,10 @@ jobs:
               http://127.0.0.1:8080/v1/telemetry \
               -H "X-Scrub-Token: ci-test-token" -H "X-Forwarded-For: $ip" \
               --data-binary @- || true
-            # Trust page + config
+            # Trust page + config + provenance
             curl -s -o /dev/null http://127.0.0.1:8080/ -H "X-Forwarded-For: $ip" || true
             curl -s -o /dev/null http://127.0.0.1:8080/Caddyfile -H "X-Forwarded-For: $ip" || true
+            curl -s -o /dev/null http://127.0.0.1:8080/version -H "X-Forwarded-For: $ip" || true
             # Malformed request line
             printf 'GET /\x01\x02 HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: %s\r\n\r\n' "$ip" \
               | timeout 2 nc 127.0.0.1 8080 > /dev/null 2>&1 || true
@@ -189,7 +190,32 @@ jobs:
             exit 1
           fi
 
-          echo "PASS: 45 requests x 5 spoofed IPs across 9 code paths. Zero IPs logged."
+          echo "PASS: 50 requests x 5 spoofed IPs across 10 code paths. Zero IPs logged."
 
-      - name: Docker image builds
-        run: docker build -t scrub:ci .
+      - name: Docker image builds, and /version reports the built commit
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg SCRUB_COMMIT="${GITHUB_SHA}" \
+            --build-arg SCRUB_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t scrub:ci .
+
+          # The provenance control is only worth anything if the running image
+          # actually reports the commit it was built from. Prove it.
+          docker run -d --name scrub-ci -p 8081:8080 \
+            -e SCRUB_TOKEN=ci -e UPSTREAM_URL=http://127.0.0.1:9999 scrub:ci
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:8081/health && break
+            sleep 0.5
+          done
+          VERSION_JSON=$(curl -s http://127.0.0.1:8081/version)
+          echo "$VERSION_JSON"
+          docker rm -f scrub-ci > /dev/null
+
+          echo "$VERSION_JSON" | grep -q "\"commit\":\"${GITHUB_SHA}\"" || {
+            echo "::error::/version does not report the commit the image was built from."
+            echo "::error::The provenance control is broken -- the deployed artifact"
+            echo "::error::could not be checked against the audited source."
+            exit 1
+          }
+          echo "PASS: /version reports the built commit."

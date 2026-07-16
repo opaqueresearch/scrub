@@ -93,6 +93,18 @@
 		output discard
 	}
 
+	# Deployment provenance — compensating control for the technical control we
+	# don't have (OHTTP). Reports the commit this container was built from, so
+	# the RUNNING artifact can be checked against the AUDITED source. A commit
+	# not in the public repo, or one without a green CI badge, voids the claim
+	# visibly from outside. Baked in at build time (Dockerfile ARG/ENV) — a
+	# running container can't restamp itself.
+	handle /version {
+		header Content-Type "application/json; charset=utf-8"
+		header Cache-Control "no-store"
+		respond `{"commit":"{$SCRUB_COMMIT:unknown}","built_at":"{$SCRUB_BUILT_AT:unknown}","repo":"https://github.com/opaqueresearch/scrub","caddy":"2.10.2"}` 200
+	}
+
 	# ---------------------------------------------------------------------
 	# Trust page — serves this Caddyfile and the README verbatim from disk.
 	# ---------------------------------------------------------------------

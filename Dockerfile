@@ -9,6 +9,16 @@
 # the base image too.
 FROM caddy:2.10.2-alpine
 
+# Provenance for /version. Build-time ARG/ENV, not runtime — a container can't
+# restamp itself with a commit it wasn't built from.
+#
+#   fly deploy --build-arg SCRUB_COMMIT=$(git rev-parse HEAD) \
+#              --build-arg SCRUB_BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ARG SCRUB_COMMIT=unknown
+ARG SCRUB_BUILT_AT=unknown
+ENV SCRUB_COMMIT=$SCRUB_COMMIT
+ENV SCRUB_BUILT_AT=$SCRUB_BUILT_AT
+
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY Caddyfile /srv/Caddyfile
 COPY public /srv/public

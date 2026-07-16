@@ -42,9 +42,16 @@ UptimeBar app  ──HTTPS──>  scrub  ──HTTPS──>  api.uptimebar.app
 **This is not anonymity.** Read this part before you decide to trust it.
 
 `scrub` and `api.uptimebar.app` are **both operated by Opaque Research LLC**. We
-run both ends. This is a policy and operational control — a "Chinese wall" — not
-a cryptographic guarantee. We could join the two if we chose to. We say we don't,
-we've published the config that shows we don't, and that's what you're trusting.
+run both ends. This is a policy and operational control, not a cryptographic
+guarantee.
+
+What stands between your IP and our data-processing service is: a config that
+discards it, CI that proves the config does that on every push, a public repo,
+and a `/version` endpoint you can use to check that the running container was
+built from a commit in that repo. Changing any of it means a commit and a
+deploy — both public.
+
+That's a real barrier. It is not mathematics.
 
 The real guarantee — where we *couldn't* see your IP even if we wanted to —
 requires a neutral third party running the relay, via
