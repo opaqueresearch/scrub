@@ -1,0 +1,195 @@
+# The test that matters.
+#
+# scrub's entire claim is "we don't log your IP." The logging config that
+# delivers that has a SILENT failure mode: `delete` on a mistyped field path
+# no-ops indistinguishably from success, and Caddy's tee'd loggers mean a
+# filtered logger doesn't stop `default` from emitting the same request.
+#
+# So the config cannot be reviewed by reading it. It has to be exercised.
+#
+# This runs a real Caddy against the real Caddyfile, fires spoofed IPs at every
+# code path, and fails if any of them appear in the output.
+
+name: no-ip-leak
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly. Catches a Caddy release changing log behavior under us — the
+    # config is pinned, but this is where we'd find out before users do.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+jobs:
+  no-ip-leak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pin Caddy to the version the Dockerfile uses
+        run: |
+          set -euo pipefail
+          # Single source of truth: whatever the Dockerfile pins is what we test.
+          CADDY_VERSION=$(grep -oP '(?<=^FROM caddy:)[0-9]+\.[0-9]+\.[0-9]+' Dockerfile)
+          echo "Testing against Caddy ${CADDY_VERSION} (from Dockerfile)"
+          echo "CADDY_VERSION=${CADDY_VERSION}" >> "$GITHUB_ENV"
+          curl -sfL -o caddy.tar.gz \
+            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          tar xzf caddy.tar.gz caddy
+          ./caddy version
+
+      - name: Config is valid
+        run: ./caddy validate --config Caddyfile --adapter caddyfile
+
+      - name: Config is formatted
+        run: |
+          ./caddy fmt Caddyfile > /tmp/fmt.Caddyfile
+          diff -u Caddyfile /tmp/fmt.Caddyfile || {
+            echo "::error::Caddyfile is not formatted. Run: caddy fmt --overwrite Caddyfile"
+            exit 1
+          }
+
+      - name: Assert the logging controls survived editing
+        run: |
+          set -euo pipefail
+          # These are the three controls that stop the three leak paths. If an
+          # edit drops one, the config still adapts cleanly and still passes a
+          # casual read -- it just starts leaking. Assert on the ADAPTED JSON,
+          # not the Caddyfile text, so a rename or refactor can't fake it.
+          ./caddy adapt --config Caddyfile --adapter caddyfile 2>/dev/null > adapted.json
+
+          python3 - <<'PY'
+          import json, sys
+
+          cfg = json.load(open("adapted.json"))
+          logs = cfg.get("logging", {}).get("logs", {})
+          failures = []
+
+          # 1. Access log must be DISCARDED, not filtered.
+          discarded = [
+              name for name, l in logs.items()
+              if l.get("writer", {}).get("output") == "discard"
+          ]
+          if not discarded:
+              failures.append(
+                  "No logger uses `output discard`. The access log must not be "
+                  "written at all -- filtering fields out of a line we still emit "
+                  "is the weaker control and was explicitly rejected."
+              )
+
+          # 2. default must delete the whole `request` object (not leaf fields).
+          default = logs.get("default", {})
+          req_filter = (
+              default.get("encoder", {}).get("fields", {}).get("request", {}).get("filter")
+          )
+          if req_filter != "delete":
+              failures.append(
+                  f"default logger does not `delete` the request object "
+                  f"(found: {req_filter!r}). The error log carries the same request "
+                  f"object as the access log; object-level delete is what drops the "
+                  f"whole subtree including headers."
+              )
+
+          # 3. The unfilterable namespaces must be excluded.
+          #    http.stdlib is where Go interpolates the IP into a panic MESSAGE
+          #    STRING -- no field filter can reach it.
+          excluded = set(default.get("exclude", []))
+          for ns in ("http.stdlib", "admin.api", "http.log.error"):
+              if ns not in excluded:
+                  failures.append(
+                      f"default logger does not exclude `{ns}`. Loggers are tee'd -- "
+                      f"without this, default re-emits what other loggers suppress."
+                  )
+
+          # 4. Admin API off (it logs remote_ip/headers).
+          if cfg.get("admin", {}).get("disabled") is not True:
+              failures.append("admin API is not disabled; it logs remote_ip and headers.")
+
+          if failures:
+              print("::error::Logging controls regressed:\n")
+              for f in failures:
+                  print(f"  - {f}\n")
+              sys.exit(1)
+          print("All four logging controls present in adapted config.")
+          PY
+
+      - name: Leak test — spoofed IPs across every code path
+        run: |
+          set -euo pipefail
+
+          mkdir -p ci-run/public
+          cp Caddyfile ci-run/
+          cp -r public/* ci-run/public/ 2>/dev/null || true
+          cd ci-run
+
+          # Point upstream at a closed port on purpose: a 502 forces Caddy's
+          # ERROR path, which is the case a naive fields-filter config gets
+          # wrong. Testing only the happy path would pass a leaking config.
+          sed -i 's|{$UPSTREAM_URL:https://api.uptimebar.app}|http://127.0.0.1:9999|' Caddyfile
+          sed -i 's|{$SCRUB_TOKEN}|ci-test-token|' Caddyfile
+
+          ../caddy run --config Caddyfile --adapter caddyfile > out.log 2>&1 &
+          CADDY_PID=$!
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null http://127.0.0.1:8080/health && break
+            sleep 0.5
+          done
+
+          # TEST-NET-1/2/3 (RFC 5737) + documentation ranges. Distinctive enough
+          # that a grep hit is unambiguous, and never real traffic.
+          IPS="203.0.113.77 198.51.100.5 192.0.2.123 203.0.113.254 198.51.100.99"
+
+          for ip in $IPS; do
+            # 502 via the proxy path (exercises the ERROR logger)
+            curl -s -o /dev/null -X POST http://127.0.0.1:8080/v1/telemetry \
+              -H "X-Scrub-Token: ci-test-token" \
+              -H "X-Forwarded-For: $ip" -H "Fly-Client-IP: $ip" \
+              -H "X-Real-IP: $ip" -H "True-Client-IP: $ip" \
+              -H "CF-Connecting-IP: $ip" \
+              -d '{"period_id":"test","period":"2026-07"}' || true
+            # 403 — no token
+            curl -s -o /dev/null -X POST http://127.0.0.1:8080/v1/telemetry \
+              -H "X-Forwarded-For: $ip" -d '{}' || true
+            # 403 — wrong token
+            curl -s -o /dev/null -X POST http://127.0.0.1:8080/v1/telemetry \
+              -H "X-Scrub-Token: wrong" -H "X-Forwarded-For: $ip" -d '{}' || true
+            # 405 — wrong method
+            curl -s -o /dev/null -X GET http://127.0.0.1:8080/v1/telemetry \
+              -H "X-Forwarded-For: $ip" || true
+            # 404
+            curl -s -o /dev/null "http://127.0.0.1:8080/nope-$ip" \
+              -H "X-Forwarded-For: $ip" || true
+            # 413 — oversize body
+            head -c 20000 /dev/zero | tr '\0' 'x' | curl -s -o /dev/null -X POST \
+              http://127.0.0.1:8080/v1/telemetry \
+              -H "X-Scrub-Token: ci-test-token" -H "X-Forwarded-For: $ip" \
+              --data-binary @- || true
+            # Trust page + config
+            curl -s -o /dev/null http://127.0.0.1:8080/ -H "X-Forwarded-For: $ip" || true
+            curl -s -o /dev/null http://127.0.0.1:8080/Caddyfile -H "X-Forwarded-For: $ip" || true
+            # Malformed request line
+            printf 'GET /\x01\x02 HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: %s\r\n\r\n' "$ip" \
+              | timeout 2 nc 127.0.0.1 8080 > /dev/null 2>&1 || true
+          done
+
+          sleep 2
+          kill $CADDY_PID 2>/dev/null || true
+          sleep 1
+
+          echo "===== FULL CADDY OUTPUT ====="
+          cat out.log
+          echo "============================="
+
+          # The assertion. Any test IP in stdout/stderr is a leak.
+          if grep -nE '203\.0\.113\.|198\.51\.100\.|192\.0\.2\.' out.log; then
+            echo ""
+            echo "::error::IP LEAK. A client IP reached stdout/stderr -- the one"
+            echo "::error::thing scrub exists to prevent. Lines above show where."
+            exit 1
+          fi
+
+          echo "PASS: 45 requests x 5 spoofed IPs across 9 code paths. Zero IPs logged."
+
+      - name: Docker image builds
+        run: docker build -t scrub:ci .

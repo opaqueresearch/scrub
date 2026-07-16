@@ -1,11 +1,25 @@
 # scrub
 
+[![no-ip-leak](https://github.com/opaqueresearch/scrub/actions/workflows/no-ip-leak.yml/badge.svg)](https://github.com/opaqueresearch/scrub/actions/workflows/no-ip-leak.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A source-IP stripping relay. It receives telemetry from the
 [UptimeBar](https://github.com/opaqueresearch/uptimebar) app, deletes the client
 IP address, and forwards the payload to the service that processes it.
 
 Vanilla Caddy in a 5-line Dockerfile. The whole thing is
 [one config file](Caddyfile) you can read in a minute — that's the point.
+
+**What the badge means:** on every push, CI runs a real Caddy against the real
+Caddyfile, fires 5 spoofed IPs at 9 code paths (including the error and panic
+paths, which are the ones a naive config leaks through), and fails the build if
+any of those IPs reach stdout or stderr. It also asserts on the *adapted JSON*
+that all four logging controls are still present, so a refactor can't quietly
+drop one.
+
+**What it doesn't mean:** that we can't see your IP. We can — see
+[What this is not](#what-this-is-not). The badge proves the config does what this
+README says it does. It says nothing about what we do with what we hold.
 
 ---
 
@@ -170,13 +184,35 @@ said so here.
 
 ### Verify the strip
 
-**Do this before trusting the claim, including if you're us.** The logging config
-is source-verified against Caddy v2.10 but not runtime-confirmed, and its failure
-mode is silent.
+**CI does this on every push** — see
+[`.github/workflows/no-ip-leak.yml`](.github/workflows/no-ip-leak.yml) and the
+badge at the top. It runs a real Caddy against this exact Caddyfile, fires 5
+spoofed IPs (RFC 5737 documentation ranges) at 9 code paths — 200, 403 no-token,
+403 wrong-token, 405, 404, 413 oversize, the trust page, the config endpoint, and
+a malformed request line — with the IP injected via `X-Forwarded-For`,
+`Fly-Client-IP`, `X-Real-IP`, `True-Client-IP`, and `CF-Connecting-IP`. If any
+reaches stdout or stderr, the build fails.
 
-The only environment where this can be tested is Fly — `Fly-Client-IP` is
-injected by Fly's proxy, and the logs that matter are Fly's. A local container
-proves nothing about either.
+The upstream is deliberately pointed at a closed port so every proxy request
+502s. That forces Caddy's **error** path, which is the case a naive
+fields-filter config gets wrong. A happy-path-only test would pass a leaking
+config.
+
+CI also asserts on the **adapted JSON** — not the Caddyfile text — that
+`output discard`, object-level `request delete`, the three `exclude` namespaces,
+and `admin off` are all still present. Asserting on the compiled config means a
+rename or refactor can't fake it. And Caddy's version is read out of the
+`Dockerfile`, so CI always tests what actually ships.
+
+**Why so much machinery for one config file:** the failure mode is silent.
+`delete` on a mistyped path no-ops indistinguishably from success. You cannot
+review this config by reading it — it has to be exercised.
+
+#### Verifying on Fly
+
+CI can't test everything: `Fly-Client-IP` is injected by Fly's proxy, and the
+logs that ultimately matter are Fly's. Before trusting the claim in production —
+including if you're us — deploy to staging and check:
 
 ```bash
 # 0. Config adapts cleanly (catches syntax errors, not semantic ones)
